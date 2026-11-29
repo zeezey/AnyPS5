@@ -557,7 +557,11 @@ void converterSegment() {
     require(untouched.ReplacedCount == 0 && untouched.Trampolines.empty() && untouched.Reports.empty() && untouched.Bytes == Bytes(0x300, 0x90), "Segment without AMD-only instructions was changed");
     auto branchInside = file;
     branchInside[0x207] = 0x02;
-    requireFailure([&] { (void)converter->Convert(branchInside, {segmentHeader(20)}); }, "Branch into an AMD-only instruction was accepted");
+    const auto entered = converter->Convert(branchInside, {segmentHeader(20)});
+    auto enteredExpected = branchInside;
+    enteredExpected[0x211] = 0x11;
+    require(entered.Trampolines.empty() && entered.KeptCount == 1 && entered.ReplacedCount == 1 && entered.Bytes == enteredExpected, "INSERTQ entered by a branch was not kept native");
+    require(entered.Reports.size() == 2 && entered.Reports[0].InstructionName == "INSERTQ" && entered.Reports[0].Offset == 0x208 && entered.Reports[0].ReplacementLength == 0 && entered.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept, "INSERTQ entered by a branch was not reported as kept");
     auto lockedRdpru = file;
     lockedRdpru[0x20F] = 0xF0;
     lockedRdpru[0x210] = 0x0F;
@@ -574,7 +578,9 @@ void converterSegment() {
     auto registerForm = file;
     const Bytes extrqRegister = {0x66, 0x0F, 0x79, 0xCA};
     std::copy(extrqRegister.begin(), extrqRegister.end(), registerForm.begin() + 0x20F);
-    requireFailure([&] { (void)converter->Convert(registerForm, {segmentHeader(20)}); }, "Short EXTRQ followed by a return was relocated");
+    const auto beforeReturn = converter->Convert(registerForm, {segmentHeader(20)});
+    require(beforeReturn.Trampolines.size() == 1 && beforeReturn.KeptCount == 1 && beforeReturn.Bytes == registerForm, "Short EXTRQ followed by a return was not kept native");
+    require(beforeReturn.Reports.size() == 2 && beforeReturn.Reports[1].InstructionName == "EXTRQ register form" && beforeReturn.Reports[1].Offset == 0x20F && beforeReturn.Reports[1].Lowering == Codegen::Amd64OnlyLowering::Kept, "Short EXTRQ followed by a return was not reported as kept");
     registerForm[0x213] = 0x90;
     const auto relocated = converter->Convert(registerForm, {segmentHeader(20)});
     require(relocated.Trampolines.size() == 2, "Short EXTRQ register form was not lowered through a stub");
@@ -593,7 +599,10 @@ void converterSegmentMappedAtInt64Max() {
     require(converted.ReplacedCount == 1 && converted.Trampolines.size() == 1, "Converter misclassified a segment mapped at 2^63");
     auto branchInto = file;
     branchInto[0x207] = 0x02;
-    requireFailure([&] { (void)converter->Convert(branchInto, {mappedAtInt64Max}); }, "A branch into an AMD-only instruction was accepted in a segment mapped at 2^63");
+    const auto entered = converter->Convert(branchInto, {mappedAtInt64Max});
+    auto enteredExpected = branchInto;
+    enteredExpected[0x211] = 0x11;
+    require(entered.Trampolines.empty() && entered.KeptCount == 1 && entered.ReplacedCount == 1 && entered.Bytes == enteredExpected, "A branch into an AMD-only instruction in a segment mapped at 2^63 did not keep it native");
     branchInto[0x207] = 0x80;
     const auto backward = converter->Convert(branchInto, {mappedAtInt64Max});
     require(backward.ReplacedCount == 1 && backward.Trampolines.size() == 1, "A backward branch from a segment mapped at 2^63 changed the conversion");
@@ -620,7 +629,12 @@ void converterRipRelativeFollower() {
     }
     for (const Bytes& following : {Bytes{0xFF, 0x15, 0x10, 0x00, 0x00, 0x00}, Bytes{0xFF, 0x25, 0x10, 0x00, 0x00, 0x00}}) {
         const auto [file, header] = withFollower(following);
-        require(failureOffset([&] { (void)converter->Convert(file, {header}); }, "RIP-relative indirect branch was moved into an EXTRQ stub") == 0x204, "RIP-relative branch failure does not carry its file offset");
+        const auto kept = converter->Convert(file, {header});
+        require(kept.Trampolines.empty() && kept.KeptCount == 1 && kept.Bytes == file && kept.Reports.size() == 1 && kept.Reports[0].Offset == 0x200 && kept.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept, "EXTRQ before a RIP-relative indirect branch was not kept native");
+        auto rdpru = file;
+        const Bytes prefixedRdpru = {0x2E, 0x0F, 0x01, 0xFD};
+        std::copy(prefixedRdpru.begin(), prefixedRdpru.end(), rdpru.begin() + 0x200);
+        require(failureOffset([&] { (void)converter->Convert(rdpru, {header}); }, "RIP-relative indirect branch was moved into an RDPRU stub") == 0x204, "RIP-relative branch failure does not carry its file offset");
     }
     for (const auto& following : kRegisterVectorOperations) {
         const auto [file, header] = withFollower(following);
@@ -791,7 +805,9 @@ void converterClzero() {
     require(pair.Offset == 0x207 && pair.Length == 6 && result.Reports[1].InstructionName == "CLZERO", "Consecutive CLZERO sites were not lowered into one stub");
     auto beforeReturn = file;
     beforeReturn[0x203] = 0xC3;
-    requireFailure([&] { (void)converter->Convert(beforeReturn, {segmentHeader(text.size())}); }, "Short CLZERO followed by a return was relocated into a site shorter than a jump");
+    const auto returned = converter->Convert(beforeReturn, {segmentHeader(text.size())});
+    require(returned.KeptCount == 1 && returned.Trampolines.size() == 1 && returned.Trampolines[0].Offset == 0x207 && returned.Trampolines[0].Length == 6 && returned.Bytes == beforeReturn, "Short CLZERO followed by a return was not kept native, or the CLZERO pair after it was not lowered");
+    require(returned.Reports.size() == 2 && returned.Reports[0].InstructionName == "CLZERO" && returned.Reports[0].Offset == 0x200 && returned.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept, "Short CLZERO followed by a return was not reported as kept");
     Bytes entered(0x300, 0xCC);
     const Bytes loop = {
         0x48, 0x83, 0xC0, 0x40,
@@ -823,6 +839,59 @@ void converterClzero() {
     const Bytes fsClzero = {0x64, 0x0F, 0x01, 0xFC};
     std::copy(fsClzero.begin(), fsClzero.end(), segmentRelative.begin() + 0x20A);
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
+}
+
+void converterKeptSse4aAndClzero() {
+    const auto convert = [](const Codegen::IAmd64OnlyConverter& converter, const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{file, converter.Convert(file, {segmentHeader(text.size())})};
+    };
+    const auto kept = [](const Codegen::ConvertResult& result, const Domain::FileByteOffset offset, const std::string& name, const std::size_t length) {
+        return std::ranges::count_if(result.Reports, [&](const Codegen::Amd64OnlySubstitutionReport& report) {
+            return report.Offset == offset && report.InstructionName == name && report.OriginalLength == length && report.ReplacementLength == 0 && report.Lowering == Codegen::Amd64OnlyLowering::Kept;
+        }) == 1;
+    };
+    const auto lowered = [](const Codegen::ConvertResult& result, const Domain::FileByteOffset offset, const std::size_t length) {
+        return std::ranges::any_of(result.Trampolines, [&](const Codegen::TrampolineSite& site) { return site.Offset == offset && site.Length == length; });
+    };
+    const Bytes fsRead = {0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    for (const auto target : {Codegen::Amd64OnlyTarget::Intel, Codegen::Amd64OnlyTarget::Rosetta, Codegen::Amd64OnlyTarget::Avx}) {
+        for (const bool keepSegmentAccesses : {false, true}) {
+            const auto converter = Codegen::MakeAmd64OnlyConverter(target, {}, keepSegmentAccesses);
+            const auto [shortFile, shortSites] = convert(*converter, {0x0F, 0x01, 0xFC, 0xC3, 0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0xC3});
+            require(shortSites.KeptCount == 1 && kept(shortSites, 0x200, "CLZERO", 3) && shortSites.Bytes == shortFile, "CLZERO with no room for a jump in its neighbours or an island was not kept native");
+            require(shortSites.Trampolines.size() == 1 && lowered(shortSites, 0x204, 7) && shortSites.Reports.size() == 2 && shortSites.Reports[1].Lowering == Codegen::Amd64OnlyLowering::Trampoline, "CLZERO with room after a kept CLZERO was not lowered through a stub");
+            const auto [enteredFile, entered] = convert(*converter, {0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0xC3, 0xEB, 0xF9});
+            require(entered.KeptCount == 1 && entered.Trampolines.empty() && kept(entered, 0x200, "CLZERO", 3) && entered.Bytes == enteredFile, "CLZERO before a branch target with no other room was not kept native");
+            const auto [prefixedFile, prefixed] = convert(*converter, {0xEB, 0x01, 0x3E, 0x48, 0x0F, 0x01, 0xFC, 0xC3});
+            require(prefixed.KeptCount == 1 && prefixed.Trampolines.empty() && kept(prefixed, 0x202, "CLZERO", 5) && prefixed.Bytes == prefixedFile, "A 5-byte CLZERO entered by a branch was not kept native");
+            const auto [wholeFile, whole] = convert(*converter, {0x3E, 0x48, 0x0F, 0x01, 0xFC, 0xC3});
+            require(whole.KeptCount == 0 && whole.Trampolines.size() == 1 && lowered(whole, 0x200, 5), "A 5-byte CLZERO was not lowered through a stub");
+            const auto [overrideFile, overridden] = convert(*converter, {0x3E, 0x0F, 0x01, 0xFC});
+            require(overridden.KeptCount == 1 && overridden.Trampolines.empty() && kept(overridden, 0x200, "CLZERO", 4) && overridden.Bytes == overrideFile, "A 4-byte CLZERO with no room for a jump was not kept native");
+            const auto [segmentFile, segment] = convert(*converter, [&] { Bytes text = {0x0F, 0x01, 0xFC}; text.insert(text.end(), fsRead.begin(), fsRead.end()); text.push_back(0xC3); return text; }());
+            if (keepSegmentAccesses)
+                require(segment.KeptCount == 1 && segment.Trampolines.empty() && kept(segment, 0x200, "CLZERO", 3) && segment.Bytes == segmentFile, "CLZERO whose only room is an FS access that must stay in place was not kept native");
+            else
+                require(segment.KeptCount == 0 && segment.Trampolines.size() == 1 && lowered(segment, 0x200, 3 + fsRead.size()), "CLZERO did not move the following FS access when segment accesses may move");
+            const auto [extrqFile, extrq] = convert(*converter, {0xEB, 0x01, 0x66, 0x0F, 0x78, 0xC0, 0x08, 0x10, 0xC3});
+            require(extrq.KeptCount == 1 && extrq.Trampolines.empty() && kept(extrq, 0x202, "EXTRQ", 6) && extrq.Bytes == extrqFile, "EXTRQ entered by a branch was not kept native");
+            const auto [extrqWholeFile, extrqWhole] = convert(*converter, {0x66, 0x0F, 0x78, 0xC0, 0x08, 0x10, 0xC3});
+            require(extrqWhole.KeptCount == 0 && extrqWhole.Trampolines.size() == 1 && lowered(extrqWhole, 0x200, 6), "EXTRQ was not lowered through a stub");
+            const auto [followedFile, followed] = convert(*converter, {0x66, 0x0F, 0x79, 0xCA, 0x48, 0x83, 0xC0, 0x40, 0xC3, 0xEB, 0xF9});
+            require(followed.KeptCount == 1 && followed.Trampolines.empty() && kept(followed, 0x200, "EXTRQ register form", 4) && followed.Bytes == followedFile, "Short EXTRQ before a branch target was not kept native");
+            const auto [takenFile, taken] = convert(*converter, {0x66, 0x0F, 0x79, 0xCA, 0x66, 0x0F, 0x79, 0xD3, 0x90, 0xC3, 0xEB, 0xF8});
+            require(taken.KeptCount == 1 && kept(taken, 0x200, "EXTRQ register form", 4) && taken.Trampolines.size() == 1 && lowered(taken, 0x204, 5) && taken.Bytes == takenFile, "A short EXTRQ kept because the EXTRQ it took is a branch target left that EXTRQ unlowered");
+            const auto [insertqFile, insertq] = convert(*converter, {0xF2, 0x0F, 0x79, 0xCA, 0xC3});
+            require(insertq.KeptCount == 1 && insertq.Trampolines.empty() && kept(insertq, 0x200, "INSERTQ register form", 4) && insertq.Bytes == insertqFile, "Short INSERTQ before a return was not kept native");
+            const auto [insertqRoomFile, insertqRoom] = convert(*converter, {0xF2, 0x0F, 0x79, 0xCA, 0x90, 0xC3});
+            require(insertqRoom.KeptCount == 0 && insertqRoom.Trampolines.size() == 1 && lowered(insertqRoom, 0x200, 5), "Short INSERTQ with room for a jump was not lowered through a stub");
+            requireFailure([&] { (void)convert(*converter, {0x0F, 0x38, 0xCD, 0xC6}); }, "SHA256MSG2 with no room for a jump was kept although it is not optional");
+            require(failureOffset([&] { (void)convert(*converter, {0xEB, 0x01, 0x2E, 0x0F, 0x01, 0xFD, 0x90, 0xC3}); }, "RDPRU entered by a branch was kept although it is not optional") == 0x203, "RDPRU branch failure does not carry the entered offset");
+            require(failureOffset([&] { (void)convert(*converter, {0x64, 0x0F, 0x01, 0xFC, 0xC3}); }, "FS-relative CLZERO was kept") == 0x200, "FS-relative CLZERO failure does not carry the file offset");
+        }
+    }
 }
 
 void rosettaSubstitutions() {
@@ -2800,6 +2869,7 @@ int main() {
         converterMonitorWait();
         converterInPlaceFollower();
         converterClzero();
+        converterKeptSse4aAndClzero();
         rosettaSubstitutions();
         xsaveoptExecution();
         converterRosetta();
