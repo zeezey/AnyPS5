@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [DCC 4_4_4_4 color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp) (libSceAgcDriver) - not measured on a console. A one-sample 4_4_4_4 UNORM target with DCC keys renders into its R16_UINT attachment like the other DCC targets: its texels are stored uncompressed and its keys end as 0xff. The 0000, 0001, 1110 and 1111 clear codes fill four 4-bit channels, with alpha in bits 12-15 under STD and ALT and in bits 0-3 under STD_REV and ALT_REV, the placement `DccAlphaOnMsb` already gives the other four-channel targets. The resident image of the target is an R16_UINT surface, which fills 0001 and 1110 as one channel; the next draw or CB metadata pass that binds the target stores the four-nibble value into the texels and marks the keys uncompressed, but a read of the resident image made before that draw (a storage or sampled use under such keys) sees the one-channel value. Multisampled DCC 4_4_4_4, DCC 10_11_11 unorm and DCC 11_11_10 float targets throw.
