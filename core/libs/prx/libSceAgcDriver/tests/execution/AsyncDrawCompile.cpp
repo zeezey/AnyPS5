@@ -5,19 +5,27 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "RuntimeAbi.hpp"
 #include "SceShaders.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -271,8 +279,265 @@ void CheckNonBlockingInvocationPreparation() {
     }
 }
 
-int main() {
+constexpr auto BusyHop = std::chrono::milliseconds(2000);
+std::atomic<int> busyHops{0};
+
+void KeepPrebuildPoolBusy(int hops) {
+    AgcDriver::DriverDetail::SubmitLibraryPrebuild([hops] {
+        busyHops.fetch_add(1);
+        std::this_thread::sleep_for(BusyHop);
+        if (hops > 1) KeepPrebuildPoolBusy(hops - 1);
+    });
+}
+
+using Clock = std::chrono::steady_clock;
+constexpr std::uint64_t WaitingProgram = 0x1234500;
+
+[[noreturn]] void FailHung(const std::string& what) {
+    std::cerr << what << '\n';
+    std::cerr.flush();
+    std::_Exit(1);
+}
+
+void RequireWaitReady() {
+    Require(AgcDriver::DriverDetail::AsyncDispatchWaitReady(), "this test runs with APS5_ASYNC_DISPATCH_WAIT_READY=1");
+}
+
+void CheckStillWaiting() {
+    using namespace std::chrono_literals;
+    using AgcDriver::DriverDetail::StillWaiting;
+    RequireWaitReady();
+    const auto start = Clock::time_point{} + 100s;
+    StillWaiting notes(WaitingProgram, "its compute pipeline to build", start, 10s);
+    Require(notes.Next() == start + 10s, "the first still waiting line of a dispatch is not due 10 s into its wait");
+    Require(!notes.Poll(start) && !notes.Poll(start + 9999ms), "a dispatch waiting without a limit printed a still waiting line before 10 s");
+    const auto first = notes.Poll(start + 10s);
+    Require(first.has_value() && first->find("compute shader 0x1234500 is still waiting for its compute pipeline to build after 10 s") != std::string::npos, "the still waiting line at 10 s does not name the shader, the work and the time: " + first.value_or("(none)"));
+    Require(!notes.Poll(start + 15s), "a dispatch waiting without a limit printed two still waiting lines in one 10 s interval");
+    const auto late = notes.Poll(start + 35s);
+    Require(late.has_value() && late->find("after 35 s") != std::string::npos, "a still waiting line polled late did not say how long the dispatch had waited: " + late.value_or("(none)"));
+    Require(notes.Next() == start + 40s, "a still waiting line polled late moved the next line off the 10 s grid");
+    Require(!notes.Poll(start + 39s) && notes.Poll(start + 40s).has_value(), "the still waiting line after a late one did not come at the next 10 s mark");
+    StillWaiting background(0, "its shader's background preparation or specialization", start, 10s);
+    const auto unnamed = background.Poll(start + 20s);
+    Require(unnamed.has_value() && unnamed->find("a dispatch is still waiting for its shader's background preparation or specialization after 20 s") != std::string::npos, "the still waiting line of a dispatch without a known shader address is wrong: " + unnamed.value_or("(none)"));
+
+    std::vector<std::string> lines;
+    const auto begin = Clock::now();
+    const auto readyAt = begin + 260ms;
+    const bool ready = AgcDriver::DriverDetail::WaitUntilReady(WaitingProgram, "its compute pipeline to build", [&](Clock::time_point deadline) {
+        std::this_thread::sleep_until(std::min(deadline, readyAt));
+        return Clock::now() >= readyAt;
+    }, 50ms, [&](const std::string& line) { lines.push_back(line); });
+    Require(ready, "a dispatch waiting without a limit stopped before its work was ready");
+    Require(Clock::now() - begin >= 250ms, "a dispatch waiting without a limit went on before its work was ready");
+    Require(lines.size() >= 1 && lines.size() <= 6,"a 260 ms wait printed " + std::to_string(lines.size()) + " still waiting lines at a 50 ms interval");
+    for (const auto& line : lines) Require(line.find("still waiting for its compute pipeline to build") != std::string::npos, "unexpected still waiting line: " + line);
+
+    auto never = std::async(std::launch::async, [] {
+        return AgcDriver::DriverDetail::WaitUntilReady(WaitingProgram, "its compute pipeline to build", [](Clock::time_point deadline) {
+            std::this_thread::sleep_until(deadline);
+            return false;
+        });
+    });
+    Require(never.wait_for(500ms) == std::future_status::timeout, "a dispatch waiting without a limit for work that never ends stopped before the process shut down");
+    LibcRequestShutdown_nid_postfix();
+    if (never.wait_for(10s) == std::future_status::timeout) FailHung("a dispatch waiting without a limit did not stop when the process shut down");
+    Require(!never.get(), "a dispatch whose work never ended reported it ready at shutdown");
+}
+
+void CheckDrawsDoNotWait() {
+    using namespace std::chrono_literals;
+    RequireWaitReady();
+    std::mutex mutex;
+    bool finished = false;
+    bool waited = false;
+    auto draw = std::async(std::launch::async, [&] {
+        const auto start = Clock::now();
+        const bool done = AgcDriver::DriverDetail::AwaitBackgroundJob(mutex, finished, waited);
+        return std::make_pair(done, Clock::now() - start);
+    });
+    if (draw.wait_for(5s) == std::future_status::timeout) {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        draw.wait();
+        Require(false, "a draw waited for its shader's background work with APS5_ASYNC_DISPATCH_WAIT_READY instead of being skipped");
+    }
+    const auto [done, took] = draw.get();
+    Require(!done && took < 1s, "a draw waited for its shader's background work with APS5_ASYNC_DISPATCH_WAIT_READY instead of being skipped (" + Ms(took) + ")");
+    auto invocation = std::async(std::launch::async, [] { CheckNonBlockingInvocationPreparation(); });
+    if (invocation.wait_for(60s) == std::future_status::timeout) FailHung("a draw's shader preparation blocked on pending background work with APS5_ASYNC_DISPATCH_WAIT_READY");
+    invocation.get();
+}
+
+void CheckLookAheadKeepsCap() {
+    using namespace std::chrono_literals;
+    using AgcDriver::DriverDetail::BackgroundWaitScope;
+    RequireWaitReady();
+    const auto cap = AgcDriver::DriverDetail::AsyncDispatchWait();
+    Require(cap > 0ms, "this test runs with a nonzero APS5_ASYNC_DISPATCH_WAIT_MS");
+    std::mutex mutex;
+    bool finished = false;
+    bool aheadWaited = false;
+    auto ahead = std::async(std::launch::async, [&] {
+        const BackgroundWaitScope scope(WaitingProgram, true);
+        const auto start = Clock::now();
+        const bool done = AgcDriver::DriverDetail::AwaitBackgroundJob(mutex, finished, aheadWaited);
+        return std::make_pair(done, Clock::now() - start);
+    });
+    if (ahead.wait_for(cap + 10s) == std::future_status::timeout) {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        ahead.wait();
+        Require(false, "a dispatch resolved ahead of its turn waited past APS5_ASYNC_DISPATCH_WAIT_MS with APS5_ASYNC_DISPATCH_WAIT_READY");
+    }
+    const auto [aheadDone, aheadTook] = ahead.get();
+    Require(!aheadDone && aheadTook < cap + 2s, "a dispatch resolved ahead of its turn did not give up at APS5_ASYNC_DISPATCH_WAIT_MS with APS5_ASYNC_DISPATCH_WAIT_READY (" + Ms(aheadTook) + ")");
+    bool turnWaited = false;
+    auto turn = std::async(std::launch::async, [&] {
+        const BackgroundWaitScope scope(WaitingProgram, false);
+        return AgcDriver::DriverDetail::AwaitBackgroundJob(mutex, finished, turnWaited);
+    });
+    const bool early = turn.wait_for(cap + 500ms) != std::future_status::timeout;
+    {
+        std::lock_guard lock(mutex);
+        finished = true;
+    }
+    if (turn.wait_for(10s) == std::future_status::timeout) FailHung("a dispatch at its turn kept waiting after its shader's background work finished");
+    const bool done = turn.get();
+    Require(!early && done, "a dispatch at its turn with APS5_ASYNC_DISPATCH_WAIT_READY gave up at APS5_ASYNC_DISPATCH_WAIT_MS instead of waiting for its shader's background work");
+}
+
+bool CheckFailedBuildReleasesWaiter() {
+    using namespace std::chrono_literals;
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    RequireWaitReady();
+    auto device = OpenVulkanTestDevice();
+    if (!device) return false;
+    ShaderRecompiler::RecompileResult failing;
+    failing.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 18u, 0u};
+    failing.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version + 1u;
+    const auto first = device->ComputePipelineAhead(failing);
+    if (first == Ahead::Unavailable) return false;
+    Require(first == Ahead::Start, "a compute pipeline that is not built yet was not handed out for a build ahead");
+    auto waiter = std::async(std::launch::async, [&] {
+        const auto start = Clock::now();
+        const bool settled = AgcDriver::DriverDetail::AwaitPipelineAhead(*device, failing, WaitingProgram);
+        return std::make_pair(settled, Clock::now() - start);
+    });
+    const bool early = waiter.wait_for(2 * AgcDriver::DriverDetail::AsyncComputeWait() + 500ms) != std::future_status::timeout;
+    bool threw = false;
     try {
+        device->PrebuildComputePipeline(failing);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    if (waiter.wait_for(10s) == std::future_status::timeout) FailHung("a build ahead that failed did not release the dispatch waiting for it with APS5_ASYNC_DISPATCH_WAIT_READY");
+    const auto [settled, took] = waiter.get();
+    Require(!early, "a dispatch waiting with APS5_ASYNC_DISPATCH_WAIT_READY for a compute pipeline built ahead gave up before the build ended (" + Ms(took) + ")");
+    Require(threw, "a build ahead with an incompatible runtime ABI did not fail");
+    Require(settled, "a dispatch waiting with APS5_ASYNC_DISPATCH_WAIT_READY for a build ahead that failed was skipped instead of building the pipeline itself");
+    Require(device->ComputePipelineAhead(failing) == Ahead::Unavailable, "a build ahead that failed left its compute pipeline queued, so the released dispatch would not build it itself");
+    return true;
+}
+
+bool CheckFailedPreparationReleasesWaiter() {
+    using namespace std::chrono_literals;
+    RequireWaitReady();
+    auto device = OpenVulkanTestDevice();
+    if (!device) return false;
+    alignas(256) static constexpr std::array<std::uint32_t, 2> UnresolvableCall{0xbe842104u, 0xbf810000u};
+    const auto program = reinterpret_cast<std::uintptr_t>(UnresolvableCall.data());
+    AgcDriver::DriverDetail::ShaderSnapshot snapshot{program, 0, 0, {UnresolvableCall.begin(), UnresolvableCall.end()}, {}};
+    ShaderRecompiler::ShaderComputeStageInfo computeInfo{};
+    computeInfo.numThreads = {1, 1, 1};
+    computeInfo.partialThreads = {1, 1, 1};
+    const ShaderRecompiler::RecompileRequest request{
+        {ShaderRecompiler::ShaderStage::Compute, program, snapshot.code, 0, {}},
+        {64, 0, {}, computeInfo, std::nullopt, std::nullopt, {}, std::nullopt},
+        device->ComputeTarget(64),
+        {0, 0, 0, 128}
+    };
+    KeepPrebuildPoolBusy(1);
+    while (busyHops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto waiter = std::async(std::launch::async, [&] {
+        const AgcDriver::DriverDetail::BackgroundWaitScope scope(program, false);
+        const auto start = Clock::now();
+        std::string outcome;
+        try {
+            static_cast<void>(AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, true));
+            outcome = "prepared";
+        } catch (const AgcDriver::DriverDetail::DrawCompilePending& pending) {
+            outcome = std::string("dropped: ") + pending.what();
+        } catch (const std::exception& error) {
+            outcome = std::string("failed: ") + error.what();
+        }
+        return std::make_pair(outcome, Clock::now() - start);
+    });
+    if (waiter.wait_for(60s) == std::future_status::timeout) FailHung("a background shader preparation that failed did not release the dispatch waiting for it with APS5_ASYNC_DISPATCH_WAIT_READY");
+    const auto [outcome, took] = waiter.get();
+    Require(outcome.starts_with("failed: ") && outcome.find("not statically resolvable") != std::string::npos, "a dispatch whose background shader preparation failed did not report the error with APS5_ASYNC_DISPATCH_WAIT_READY (" + outcome + ")");
+    Require(took >= BusyHop - 500ms, "the failing preparation did not wait behind the busy library prebuild pool (" + Ms(took) + ", " + outcome + "), so this test did not wait for it");
+    return true;
+}
+
+std::atomic<int> failedCreates{0};
+
+void FailCreateOnPrebuildPool(bool background) {
+    if (!background) return;
+    failedCreates.fetch_add(1);
+    std::this_thread::sleep_for(BusyHop);
+    throw std::runtime_error("compute pipeline creation on the library prebuild pool failed in this test");
+}
+
+bool CheckFailedCreateReleasesWaiter() {
+    using namespace std::chrono_literals;
+    RequireWaitReady();
+    Require(AgcDriver::DriverDetail::AsyncDrawCompile() && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0, "this test runs with APS5_ASYNC_DRAW_COMPILE=1 and APS5_ASYNC_COMPUTE_WORDS=0");
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return false;
+    }
+    Output.fill(Untouched);
+    AgcDriver::VulkanDevice::SetComputeCreateHookForTest(&FailCreateOnPrebuildPool);
+    const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    auto run = std::async(std::launch::async, [] { Dispatch(); });
+    if (run.wait_for(60s) == std::future_status::timeout) FailHung("a build ahead that failed while creating its compute pipeline did not release the dispatch waiting for it with APS5_ASYNC_DISPATCH_WAIT_READY");
+    run.get();
+    AgcDriver::VulkanDevice::SetComputeCreateHookForTest(nullptr);
+    const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
+    Require(failedCreates.load() >= 1, "the build ahead never reached the compute pipeline creation, so this test did not fail it");
+    Require(Done(), "a dispatch whose build ahead failed was skipped with APS5_ASYNC_DISPATCH_WAIT_READY instead of building its compute pipeline itself");
+    Require(after.created > before.created, "the dispatch stored without creating its compute pipeline itself after the build ahead failed");
+    AgcDriverShutdown_nid_postfix();
+    return true;
+}
+
+int RunWaitReadyCheck(const std::string& mode) {
+    bool ran = true;
+    if (mode == "--wait-ready-still-waiting") CheckStillWaiting();
+    else if (mode == "--wait-ready-draw-skipped") CheckDrawsDoNotWait();
+    else if (mode == "--wait-ready-look-ahead") CheckLookAheadKeepsCap();
+    else if (mode == "--wait-ready-failed-build") ran = CheckFailedBuildReleasesWaiter();
+    else if (mode == "--wait-ready-failed-create") ran = CheckFailedCreateReleasesWaiter();
+    else ran = CheckFailedPreparationReleasesWaiter();
+    AgcDriver::DriverDetail::CloseRegistrationPreparation();
+    if (!ran) return VulkanTestSkipped;
+    std::printf("async draw compile tests passed (%s)\n", mode.c_str());
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    try {
+        const std::string mode = argc > 1 ? argv[1] : "";
+        const bool waitReadyCheck = mode == "--wait-ready-still-waiting" || mode == "--wait-ready-draw-skipped" || mode == "--wait-ready-look-ahead" || mode == "--wait-ready-failed-build" || mode == "--wait-ready-failed-create" || mode == "--wait-ready-failed-preparation";
+        Require(mode.empty() || waitReadyCheck || mode == "--busy-pool-runs" || mode == "--busy-pool-skips", "unknown argument " + mode);
+        if (waitReadyCheck) return RunWaitReadyCheck(mode);
+        const bool busyPool = !mode.empty();
         CheckSlidingWaitBudget();
         CheckFailedBuildAhead();
         CheckNonBlockingInvocationPreparation();
@@ -283,6 +548,10 @@ int main() {
         Output.fill(Untouched);
         const bool async = AgcDriver::DriverDetail::AsyncDrawCompile();
         const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        if (busyPool) {
+            KeepPrebuildPoolBusy(3);
+            while (busyHops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::size_t attempts = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         do {
@@ -296,8 +565,11 @@ int main() {
         Require(Done(), "the dispatch never stored after its shader was prepared and specialized in the background");
         Require(async || attempts == 1, "a dispatch without APS5_ASYNC_DRAW_COMPILE needed more than one attempt");
         const bool ahead = async && AgcDriver::DriverDetail::AsyncComputePipelineWords() == 0;
-        const bool waits = async && AgcDriver::DriverDetail::AsyncDispatchWait().count() > 0 && (!ahead || AgcDriver::DriverDetail::AsyncComputeWait().count() > 0);
-        Require(!waits || attempts == 1, "a dispatch whose shader was prepared and specialized in the background within APS5_ASYNC_DISPATCH_WAIT_MS, and whose compute pipeline was built ahead within APS5_ASYNC_COMPUTE_WAIT_MS, was skipped (" + std::to_string(attempts) + " attempts)");
+        const bool waitReady = AgcDriver::DriverDetail::AsyncDispatchWaitReady();
+        const bool waits = async && (waitReady || (AgcDriver::DriverDetail::AsyncDispatchWait().count() > 0 && (!ahead || AgcDriver::DriverDetail::AsyncComputeWait().count() > 0)));
+        if (mode == "--busy-pool-runs") Require(attempts == 1, "a dispatch whose shader or compute pipeline was held back by a busy library prebuild pool was skipped instead of waiting for it (" + std::to_string(attempts) + " attempts)");
+        else if (mode == "--busy-pool-skips") Require(attempts > 1, "a dispatch whose wait cap is shorter than a busy library prebuild pool held its shader or compute pipeline back ran on its first attempt");
+        else Require(!waits || attempts == 1, "a dispatch whose shader was prepared and specialized in the background within APS5_ASYNC_DISPATCH_WAIT_MS, and whose compute pipeline was built ahead within APS5_ASYNC_COMPUTE_WAIT_MS, was skipped (" + std::to_string(attempts) + " attempts)");
         const auto after = AgcDriver::VulkanDevice::ComputePipelineCounts();
         Require(after.created > before.created, "the dispatch stored without creating a compute pipeline");
         if (ahead) Require(after.created - before.created == after.ahead - before.ahead, "a dispatch with APS5_ASYNC_DRAW_COMPILE and APS5_ASYNC_COMPUTE_WORDS=0 created its compute pipeline itself (" + std::to_string(after.created - before.created) + " created, " + std::to_string(after.ahead - before.ahead) + " on the library prebuild pool)");

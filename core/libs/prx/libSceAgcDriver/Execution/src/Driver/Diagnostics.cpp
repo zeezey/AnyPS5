@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -146,6 +148,62 @@ std::chrono::milliseconds AsyncComputeWait() {
     return wait;
 }
 
+bool AsyncDispatchWaitReady() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_ASYNC_DISPATCH_WAIT_READY");
+        return text != nullptr && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
+void NoteLongDispatchWait(std::uint64_t address, const char* what, std::chrono::steady_clock::duration waited) {
+    if (waited < std::chrono::seconds(1)) return;
+    struct LongWaits {
+        std::mutex mutex;
+        std::chrono::steady_clock::time_point last{};
+        std::uint64_t quiet = 0;
+    };
+    static auto* waits = new LongWaits();
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(waits->mutex);
+    if (waits->last != std::chrono::steady_clock::time_point{} && now - waits->last < std::chrono::seconds(10)) {
+        ++waits->quiet;
+        return;
+    }
+    waits->last = now;
+    char shader[48] = "";
+    if (address != 0) std::snprintf(shader, sizeof(shader), " of compute shader 0x%llx", static_cast<unsigned long long>(address));
+    std::fprintf(stderr, "[dispatch] a dispatch%s waited %.0f ms for %s (APS5_ASYNC_DISPATCH_WAIT_READY); %llu more waits of 1 s or more since the last such line\n", shader, std::chrono::duration<double, std::milli>(waited).count(), what, static_cast<unsigned long long>(waits->quiet));
+    waits->quiet = 0;
+}
+
+StillWaiting::StillWaiting(std::uint64_t address, const char* what, Clock::time_point start, Clock::duration interval) : address(address), what(what), start(start), interval(std::max(interval, Clock::duration(1))), next(start + this->interval) {}
+
+std::optional<std::string> StillWaiting::Poll(Clock::time_point now) {
+    if (now < next) return std::nullopt;
+    const auto waited = now - start;
+    next = start + interval * (waited / interval + 1);
+    char shader[48] = "";
+    if (address != 0) std::snprintf(shader, sizeof(shader), " of compute shader 0x%llx", static_cast<unsigned long long>(address));
+    char line[256];
+    std::snprintf(line, sizeof(line), "[dispatch] a dispatch%s is still waiting for %s after %lld s (APS5_ASYNC_DISPATCH_WAIT_READY)", shader, what, static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(waited).count()));
+    return std::string(line);
+}
+
+bool WaitUntilReady(std::uint64_t address, const char* what, const std::function<bool(std::chrono::steady_clock::time_point)>& waitUntil, std::chrono::steady_clock::duration interval, const std::function<void(const std::string&)>& report) {
+    constexpr auto shutdownCheck = std::chrono::milliseconds(100);
+    const auto shutdown = LibcShutdownToken_nid_postfix();
+    StillWaiting notes(address, what, std::chrono::steady_clock::now(), interval);
+    while (true) {
+        if (waitUntil(std::min(notes.Next(), std::chrono::steady_clock::now() + shutdownCheck))) return true;
+        if (const auto line = notes.Poll(std::chrono::steady_clock::now())) {
+            if (report) report(*line);
+            else std::fprintf(stderr, "%s\n", line->c_str());
+        }
+        if (shutdown.stop_requested()) return false;
+    }
+}
+
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}
 
 SlidingWaitBudget::Grant SlidingWaitBudget::Take(Clock::time_point now) {
@@ -177,6 +235,9 @@ SlidingWaitBudget& ComputePipelineWaitBudget() {
 namespace {
 
 struct BackgroundWaitTag;
+
+constexpr std::uint64_t InBackgroundWaitScope = 1;
+constexpr std::uint64_t LookAheadWait = 2;
 
 struct BackgroundWaitBudget {
     std::mutex mutex;
@@ -221,20 +282,42 @@ DroppedDispatches& droppedDispatches() {
 
 }
 
-BackgroundWaitScope::BackgroundWaitScope() : previous(HostThreadSlot<bool, BackgroundWaitTag>::Get()) {
-    HostThreadSlot<bool, BackgroundWaitTag>::Set(true);
+BackgroundWaitScope::BackgroundWaitScope(std::uint64_t address, bool lookAhead) : previous(HostThreadSlot<std::uint64_t, BackgroundWaitTag>::Get()) {
+    HostThreadSlot<std::uint64_t, BackgroundWaitTag>::Set(InBackgroundWaitScope | (lookAhead ? LookAheadWait : 0u) | (address << 2u));
 }
 
 BackgroundWaitScope::~BackgroundWaitScope() {
-    HostThreadSlot<bool, BackgroundWaitTag>::Set(previous);
+    HostThreadSlot<std::uint64_t, BackgroundWaitTag>::Set(previous);
 }
 
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected) {
+    const auto scope = HostThreadSlot<std::uint64_t, BackgroundWaitTag>::Get();
+    const bool untilReady = (scope & InBackgroundWaitScope) != 0 && (scope & LookAheadWait) == 0 && AsyncDispatchWaitReady();
     {
         std::lock_guard lock(mutex);
         if (finished == expected) return true;
-        if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
-        waited = true;
+        if ((scope & InBackgroundWaitScope) == 0) return false;
+        if (!untilReady) {
+            if (waited || AsyncDispatchWait().count() <= 0) return false;
+            waited = true;
+        }
+    }
+    if (untilReady) {
+        constexpr const char* what = "its shader's background preparation or specialization";
+        const auto address = scope >> 2u;
+        const auto start = std::chrono::steady_clock::now();
+        const bool done = WaitUntilReady(address, what, [&](std::chrono::steady_clock::time_point deadline) {
+            while (true) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (finished == expected) return true;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        if (done) NoteLongDispatchWait(address, what, std::chrono::steady_clock::now() - start);
+        return done;
     }
     const auto allowed = takeBackgroundWait();
     if (allowed <= std::chrono::steady_clock::duration{}) return false;

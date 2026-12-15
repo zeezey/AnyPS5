@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -12,6 +13,14 @@
 #include <string>
 #include <string_view>
 #include <utility>
+
+namespace ShaderRecompiler {
+struct RecompileResult;
+}
+
+namespace AgcDriver {
+class VulkanDevice;
+}
 
 namespace AgcDriver::DriverDetail {
 
@@ -36,6 +45,27 @@ bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();
+bool AsyncDispatchWaitReady();
+void NoteLongDispatchWait(std::uint64_t address, const char* what, std::chrono::steady_clock::duration waited);
+
+class StillWaiting {
+public:
+    using Clock = std::chrono::steady_clock;
+    StillWaiting(std::uint64_t address, const char* what, Clock::time_point start, Clock::duration interval);
+    Clock::time_point Next() const { return next; }
+    std::optional<std::string> Poll(Clock::time_point now);
+
+private:
+    std::uint64_t address;
+    const char* what;
+    Clock::time_point start;
+    Clock::duration interval;
+    Clock::time_point next;
+};
+
+bool WaitUntilReady(std::uint64_t address, const char* what, const std::function<bool(std::chrono::steady_clock::time_point)>& waitUntil, std::chrono::steady_clock::duration interval = std::chrono::seconds(10), const std::function<void(const std::string&)>& report = {});
+
+bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader, std::uint64_t address = 0);
 
 class SlidingWaitBudget {
 public:
@@ -61,13 +91,13 @@ SlidingWaitBudget& ComputePipelineWaitBudget();
 
 class BackgroundWaitScope {
 public:
-    BackgroundWaitScope();
+    explicit BackgroundWaitScope(std::uint64_t address = 0, bool lookAhead = false);
     ~BackgroundWaitScope();
     BackgroundWaitScope(const BackgroundWaitScope&) = delete;
     BackgroundWaitScope& operator=(const BackgroundWaitScope&) = delete;
 
 private:
-    bool previous;
+    std::uint64_t previous;
 };
 
 class SynchronousDrawCompileScope {

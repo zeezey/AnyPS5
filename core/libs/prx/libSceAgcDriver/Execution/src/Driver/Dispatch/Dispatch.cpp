@@ -64,7 +64,16 @@ void NotePipelineReady(std::uint64_t address) {
     skips.any.store(!skips.skipped.empty(), std::memory_order_relaxed);
 }
 
-bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader) {
+}
+
+bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileResult& shader, std::uint64_t address) {
+    if (AsyncDispatchWaitReady()) {
+        constexpr const char* what = "its compute pipeline to build";
+        const auto start = std::chrono::steady_clock::now();
+        const bool settled = WaitUntilReady(address, what, [&](std::chrono::steady_clock::time_point deadline) { return device.AwaitComputePipelineAhead(shader, deadline); });
+        if (settled) NoteLongDispatchWait(address, what, std::chrono::steady_clock::now() - start);
+        return settled;
+    }
     auto& budget = ComputePipelineWaitBudget();
     const auto start = std::chrono::steady_clock::now();
     const auto grant = budget.Take(start);
@@ -73,6 +82,8 @@ bool AwaitPipelineAhead(VulkanDevice& device, const ShaderRecompiler::RecompileR
     budget.Finish(grant, std::chrono::steady_clock::now());
     return settled;
 }
+
+namespace {
 
 constexpr std::uint32_t computeStartX = 0x204;
 constexpr std::uint32_t computeStartY = 0x205;
@@ -779,7 +790,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
-            const BackgroundWaitScope backgroundWait;
+            const BackgroundWaitScope backgroundWait(address, resolving);
             auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
             timing.Mark("prepared_invocation");
 
@@ -937,7 +948,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 throw;
             }
         }
-        if ((ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *compiledResult)) {
+        if ((ahead == VulkanDevice::PipelineAhead::Start || ahead == VulkanDevice::PipelineAhead::Building) && !AwaitPipelineAhead(*localDevice, *compiledResult, address)) {
             NotePipelineSkip(address, compiledResult->spirv.size());
             return;
         }
